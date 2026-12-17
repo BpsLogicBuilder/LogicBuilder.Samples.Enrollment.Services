@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 env:
-  DOTNET_VERSION: "10.0.x"
+  DOTNET_VERSION: "11.0.x"
   NODE_VERSION: "22.x"
   PROJECT_NAME: "LogicBuilder.Samples.Enrollment.Services"
 
@@ -161,8 +161,20 @@ jobs:
           EXPECTED_CERTIFICATE_THUMBPRINT=$(az deployment group show --resource-group ${{ env.RESOURCE_GROUP }} --name main --query properties.outputs.enrollBslCertificateThumbprint.value -o tsv)
           echo "::add-mask::$EXPECTED_CERTIFICATE_THUMBPRINT"
 
+          BSL_SERVICE_NAME=$(az deployment group show --resource-group ${{ env.RESOURCE_GROUP }} --name main --query properties.outputs.bslServiceName.value -o tsv)
+          echo "::add-mask::$BSL_SERVICE_NAME"
+
+          SQL_DATABASE_NAME=$(az deployment group show --resource-group ${{ env.RESOURCE_GROUP }} --name sql-server --query properties.outputs.sqlDatabaseName.value -o tsv)
+          echo "::add-mask::$SQL_DATABASE_NAME"
+
+          SQL_SERVER_NAME=$(az deployment group show --resource-group ${{ env.RESOURCE_GROUP }} --name sql-server --query properties.outputs.sqlServerName.value -o tsv)
+          echo "::add-mask::$SQL_SERVER_NAME"
+
           echo "acr_name=$ACR_NAME" >> $GITHUB_OUTPUT
           echo "expected_certificate_thumbprint=$EXPECTED_CERTIFICATE_THUMBPRINT" >> $GITHUB_OUTPUT
+          echo "bsl_service_name=$BSL_SERVICE_NAME" >> $GITHUB_OUTPUT
+          echo "sql_database_name=$SQL_DATABASE_NAME" >> $GITHUB_OUTPUT
+          echo "sql_server_name=$SQL_SERVER_NAME" >> $GITHUB_OUTPUT
 
     - name: Build and Upload Enrollment.Bsl Image
       env:
@@ -178,7 +190,7 @@ jobs:
       env:
         IMAGE_TAG: "v1.0.${{ github.run_number }}"
         RESOURCE_GROUP: ${{ secrets.AZURE_RG_ENROLLMENT }}
-        CONNECTION_STRING: ${{ secrets.ENROLLMENT_DB_CONNECTION_STRING }}
+        CONNECTION_STRING: "Server=tcp:${{ steps.get_deployment_outputs.outputs.sql_server_name }}.database.windows.net,1433;Initial Catalog=${{ steps.get_deployment_outputs.outputs.sql_database_name }};Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;Authentication=Active Directory Default;"
         EXPECTED_CERTIFICATE_THUMBPRINT: ${{ steps.get_deployment_outputs.outputs.expected_certificate_thumbprint }}
       with:
         subscriptionId: ${{ secrets.AZURE_SUBSCRIPTION }}
@@ -186,3 +198,73 @@ jobs:
         parameters: imageTag=${{ env.IMAGE_TAG }} dbConnectionString="${{ env.CONNECTION_STRING }}" expectedCerificateThumbprint="${{ env.EXPECTED_CERTIFICATE_THUMBPRINT }}"
         template: ./infrastructure/enrollmentbsl.bicep
         failOnStdErr: false
+
+    - name: Install go-sqlcmd
+      run: |
+        SQLCMD_VERSION=1.11.0
+        curl --proto "=https" -fL "https://github.com/microsoft/go-sqlcmd/releases/download/v${SQLCMD_VERSION}/sqlcmd-linux-amd64.tar.bz2" -o sqlcmd.tar.bz2
+        tar -xjf sqlcmd.tar.bz2 sqlcmd
+        sudo install -m 0755 sqlcmd /usr/local/bin/sqlcmd
+        rm -f sqlcmd.tar.bz2 sqlcmd
+        sqlcmd --version
+
+    - name: Add GitHub Runner IP to SQL Firewall
+      env:
+        RESOURCE_GROUP: ${{ secrets.AZURE_RG_ENROLLMENT }}
+        SQL_SERVER_NAME: ${{ steps.get_deployment_outputs.outputs.sql_server_name }}
+      run: |
+        RUNNER_IP=$(curl -4 -s -f https://api.ipify.org)
+        echo "RUNNER_IP=$RUNNER_IP" >> $GITHUB_ENV
+        az sql server firewall-rule create \
+          --resource-group ${{ env.RESOURCE_GROUP}} \
+          --server ${{ env.SQL_SERVER_NAME }} \
+          --name "GitHubRunner-${{ github.run_id }}" \
+          --start-ip-address $RUNNER_IP \
+          --end-ip-address $RUNNER_IP
+
+    - name: Create Managed Identity BSL Service in Azure SQL
+      env:
+        BSL_SERVICE_NAME: ${{ steps.get_deployment_outputs.outputs.bsl_service_name }}
+        SQL_DATABASE_NAME: ${{ steps.get_deployment_outputs.outputs.sql_database_name }}
+        SQL_SERVER_NAME: ${{ steps.get_deployment_outputs.outputs.sql_server_name }}
+        RESOURCE_GROUP: ${{ secrets.AZURE_RG_ENROLLMENT }}
+      run: |
+        APP_PRINCIPAL_ID=$(az containerapp show --name ${{ env.BSL_SERVICE_NAME }} --resource-group ${{ env.RESOURCE_GROUP }} --query identity.principalId -o tsv)
+        APP_CLIENT_ID=$(az ad sp show --id "$APP_PRINCIPAL_ID" --query appId -o tsv)
+
+        cat << 'EOF' > /tmp/create_user.sql
+        DECLARE @appName sysname = N'$(ContainerAppName)';
+        DECLARE @clientId uniqueidentifier = '$(ContainerAppClientId)';
+        DECLARE @sid varbinary(16) = CAST(@clientId AS varbinary(16));
+
+        IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = @appName)
+        BEGIN
+            DECLARE @createSql nvarchar(max) = 
+                N'CREATE USER ' + QUOTENAME(@appName) + 
+                N' WITH SID = ' + CONVERT(nvarchar(34), @sid, 1) + N', TYPE = E;';
+            EXEC sp_executesql @createSql;
+        END
+
+        ALTER ROLE db_datareader ADD MEMBER [$(ContainerAppName)];
+        ALTER ROLE db_datawriter ADD MEMBER [$(ContainerAppName)];
+        EOF
+
+        sqlcmd -S "${{ env.SQL_SERVER_NAME }}.database.windows.net" \
+                -d "${{ env.SQL_DATABASE_NAME }}" \
+                --authentication-method=ActiveDirectoryDefault \
+                -v ContainerAppName="${{ env.BSL_SERVICE_NAME }}" \
+                  ContainerAppClientId="$APP_CLIENT_ID" \
+                -i /tmp/create_user.sql
+
+        rm -f /tmp/create_user.sql
+
+    - name: Remove GitHub Runner IP from SQL Firewall
+      if: always()
+      env:
+        RESOURCE_GROUP: ${{ secrets.AZURE_RG_ENROLLMENT }}
+        SQL_SERVER_NAME: ${{ steps.get_deployment_outputs.outputs.sql_server_name }}
+      run: |
+        az sql server firewall-rule delete \
+          --resource-group ${{ env.RESOURCE_GROUP}} \
+          --server ${{ env.SQL_SERVER_NAME }} \
+          --name "GitHubRunner-${{ github.run_id }}" || true
