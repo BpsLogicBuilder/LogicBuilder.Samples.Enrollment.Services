@@ -1,4 +1,6 @@
-﻿using LogicBuilder.App.Utils.Json;
+﻿using Enrollment.Domain.Entities;
+using LogicBuilder.App.Bsl.Business.Responses;
+using LogicBuilder.App.Utils.Json;
 using LogicBuilder.Domain.Json;
 using LogicBuilder.Expressions.Utils.Json;
 using System;
@@ -21,8 +23,8 @@ namespace Enrollment.Api.Tests
                 var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
                 options.Converters.Add(new DescriptorConverter());
-                options.Converters.Add(new ModelConverter());
-                options.Converters.Add(new ObjectConverter());
+                options.Converters.Add(new ModelConverter(typeof(UserModel).Assembly));
+                options.Converters.Add(new ObjectConverter(typeof(DescriptorConverter).Assembly, typeof(UserModel).Assembly, typeof(GetListResponse).Assembly));
 
                 _default = options;
 
